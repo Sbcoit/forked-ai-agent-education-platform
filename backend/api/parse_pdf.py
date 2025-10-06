@@ -1,22 +1,29 @@
+import hashlib
 import os
+import tempfile
 import asyncio
 import json
 import re
+import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Form
 from sqlalchemy.orm import Session
 import httpx
 import openai
 from typing import List, Optional
-# PyPDF2 removed - using LlamaParse for all PDF parsing
 from datetime import datetime
 import unicodedata
 from functools import wraps
 import time
 
+# LlamaIndex LlamaParse plugin for PDF parsing
+from llama_index.readers.llama_parse import LlamaParse
+from llama_index.core import SimpleDirectoryReader
+
 from database.connection import get_db, settings
 from database.models import Scenario, ScenarioPersona, ScenarioScene, ScenarioFile, scene_personas
 from services.embedding_service import embedding_service
+
 
 # =============================================================================
 # IMAGE GENERATION: ENABLED
@@ -40,6 +47,31 @@ from .pdf_progress import progress_manager
 secure_print_api_key_status("LLAMAPARSE_API_KEY", LLAMAPARSE_API_KEY)
 secure_print_api_key_status("OPENAI_API_KEY", OPENAI_API_KEY)
 
+# Validate LlamaParse API key configuration
+def validate_llamaparse_config():
+    """Validate LlamaParse configuration and provide helpful error messages"""
+    if not LLAMAPARSE_API_KEY:
+        debug_log("[ERROR] LLAMAPARSE_API_KEY is not configured")
+        return False, "LlamaParse API key is not configured. Please set LLAMAPARSE_API_KEY environment variable."
+    
+    if len(LLAMAPARSE_API_KEY) < 20:
+        debug_log("[ERROR] LLAMAPARSE_API_KEY appears to be too short")
+        return False, "LlamaParse API key appears to be invalid (too short). Please check your API key."
+    
+    if not LLAMAPARSE_API_KEY.startswith(('llx-', 'll-')):
+        debug_log("[WARNING] LLAMAPARSE_API_KEY doesn't start with expected prefix")
+        # This is just a warning, not an error, as API key formats might change
+    
+    debug_log(f"[SUCCESS] LlamaParse API key configured (length: {len(LLAMAPARSE_API_KEY)})")
+    return True, "LlamaParse API key is properly configured"
+
+# Validate configuration on startup
+_is_valid, _config_message = validate_llamaparse_config()
+if not _is_valid:
+    debug_log(f"[CONFIG_ERROR] {_config_message}")
+else:
+    debug_log(f"[CONFIG_SUCCESS] {_config_message}")
+
 router = APIRouter()
 
 # Performance optimization constants
@@ -50,8 +82,7 @@ MAX_CONCURRENT_IMAGES = 4      # Limit concurrent image generations
 # Thread pool for CPU-bound operations
 CPU_EXECUTOR = ThreadPoolExecutor(max_workers=4)
 
-LLAMAPARSE_API_URL = "https://api.cloud.llamaindex.ai/api/parsing/upload"
-LLAMAPARSE_JOB_URL = "https://api.cloud.llamaindex.ai/api/parsing/job"
+# LlamaParse API URLs no longer needed - using LlamaIndex plugin instead
 
 def async_retry(retries: int = 3, delay: float = 1.0):
     """Decorator for async retry logic with exponential backoff"""
@@ -101,22 +132,65 @@ async def parse_file_flexible(file: UploadFile, session_id: str = None) -> str:
     """Parse a file using the appropriate method based on file type."""
     filename = file.filename.lower() if file.filename else ""
     
+    # Read file contents once to avoid "read of closed file" errors
+    try:
+        # Reset file position to beginning in case it was already read
+        if hasattr(file.file, 'seek'):
+            file.file.seek(0)
+        file_contents = await file.read()
+        file_size = len(file_contents)
+        debug_log(f"[FILE_PROCESSING] File: {file.filename}, size: {file_size} bytes")
+        
+        if file_size == 0:
+            raise HTTPException(status_code=400, detail="File is empty.")
+            
+    except Exception as e:
+        debug_log(f"[FILE_PROCESSING] Could not read file: {e}")
+        raise HTTPException(status_code=400, detail=f"Could not read file: {e}")
+    
     # For PDF files, use LlamaParse
     if filename.endswith('.pdf') or file.content_type == "application/pdf":
-        return await parse_with_llamaparse(file, session_id)
+        return await parse_with_llamaparse_contents(file_contents, file.filename, file.content_type, session_id)
     
     # For text-based files, extract text directly
     elif filename.endswith(('.txt', '.md')) or file.content_type in ["text/plain", "text/markdown"]:
-        return await extract_text_from_file(file)
+        return await extract_text_from_contents(file_contents, file.filename)
     
     # For Word documents, try to extract text (basic implementation)
     elif filename.endswith(('.doc', '.docx')) or file.content_type in ["application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"]:
-        return await extract_text_from_file(file)
+        return await extract_text_from_contents(file_contents, file.filename)
     
     else:
         # Fallback: try LlamaParse for other file types
         debug_log(f"Unknown file type {file.content_type}, trying LlamaParse as fallback...")
-        return await parse_with_llamaparse(file)
+        return await parse_with_llamaparse_contents(file_contents, file.filename, file.content_type, session_id)
+
+async def parse_file_flexible_from_contents(file_contents: bytes, filename: str, content_type: str, session_id: str = None) -> str:
+    """Parse file contents that have already been read to avoid file stream issues."""
+    filename_lower = filename.lower() if filename else ""
+    
+    debug_log(f"[FILE_PROCESSING] File: {filename}, size: {len(file_contents)} bytes")
+    
+    if len(file_contents) == 0:
+        raise HTTPException(status_code=400, detail="File is empty.")
+    
+    # For PDF files, use LlamaParse
+    if filename_lower.endswith('.pdf') or content_type == "application/pdf":
+        return await parse_with_llamaparse_contents(file_contents, filename, content_type, session_id)
+    
+    # For text-based files, extract text directly
+    elif filename_lower.endswith(('.txt', '.md')) or content_type in ["text/plain", "text/markdown"]:
+        return await extract_text_from_contents(file_contents, filename)
+    
+    # For Word documents, try to extract text (basic implementation)
+    elif filename_lower.endswith(('.doc', '.docx')) or content_type in ["application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"]:
+        return await extract_text_from_contents(file_contents, filename)
+    
+    else:
+        # Fallback: try LlamaParse for other file types
+        debug_log(f"Unknown file type {content_type}, trying LlamaParse as fallback...")
+        return await parse_with_llamaparse_contents(file_contents, filename, content_type, session_id)
+
 
 async def extract_text_from_file(file: UploadFile) -> str:
     """Extract text from text-based files (TXT, MD, etc.)"""
@@ -127,152 +201,142 @@ async def extract_text_from_file(file: UploadFile) -> str:
     except Exception as e:
         return f"[File: {file.filename}]\n[Could not extract text: {e}]\n"
 
+async def extract_text_from_contents(file_contents: bytes, filename: str) -> str:
+    """Extract text from file contents (TXT, MD, etc.)"""
+    try:
+        text = file_contents.decode('utf-8', errors='ignore')
+        return f"[File: {filename}]\n{text.strip()}\n"
+    except Exception as e:
+        return f"[File: {filename}]\n[Could not extract text: {e}]\n"
+
+
 # Global semaphore for LlamaParse requests
 _llamaparse_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LLAMAPARSE)
 
+# Initialize LlamaParse with the plugin
+def get_llamaparse_parser():
+    """Get LlamaParse parser instance with proper configuration"""
+    return LlamaParse(
+        api_key=LLAMAPARSE_API_KEY,
+        result_type="markdown",  # Get markdown output
+        verbose=True,
+        language="en"
+    )
+
 @async_retry(retries=3, delay=2.0)
-async def parse_with_llamaparse(file: UploadFile, session_id: str = None) -> str:
-    """Send a file to LlamaParse and return the parsed markdown content with rate limiting."""
+async def parse_with_llamaparse_contents(file_contents: bytes, filename: str, content_type: str, session_id: str = None) -> str:
+    """Parse file contents using LlamaIndex LlamaParse plugin"""
+    debug_log(f"[LLAMAPARSE] Processing file with LlamaIndex plugin: {filename}, content_type: {content_type}")
+    
+    file_size = len(file_contents)
+    debug_log(f"[LLAMAPARSE] File size: {file_size} bytes")
+    
+    if file_size == 0:
+        raise HTTPException(status_code=400, detail="File is empty.")
+    
     if not LLAMAPARSE_API_KEY:
+        debug_log("[ERROR] LlamaParse API key not configured")
         raise HTTPException(status_code=500, detail="LlamaParse API key not configured.")
     
+    # Validate file before processing
+    if not validate_llamaparse_config()[0]:
+        debug_log("[ERROR] LlamaParse configuration validation failed")
+        raise HTTPException(status_code=500, detail="LlamaParse configuration validation failed.")
+    
+    
     async with _llamaparse_semaphore:  # Rate limiting
-        debug_log(f"[OPTIMIZED] Starting LlamaParse for {file.filename}")
-        start_time = time.time()
-        
         try:
-            # Update progress: Starting upload
+            # Update progress if session_id provided
             if session_id:
-                progress_manager.update_progress(session_id, "upload", 10, "Reading file...")
+                progress_manager.update_progress(session_id, "upload", 10, "Preparing file for LlamaParse...")
             
-            # Read file contents once and store them
-            contents = await file.read()
-            headers = {"Authorization": f"Bearer {LLAMAPARSE_API_KEY}"}
-            files = {"file": (file.filename, contents, file.content_type)}
+            # Create temporary file for LlamaIndex LlamaParse plugin
             
-            # Update progress: File read, starting upload
-            if session_id:
-                progress_manager.update_progress(session_id, "upload", 50, "Uploading to LlamaParse...")
+            with tempfile.NamedTemporaryFile(delete=False, suffix=f"_{filename}") as temp_file:
+                temp_file.write(file_contents)
+                temp_file_path = temp_file.name
             
-            # Use optimized HTTP client with connection pooling
-            limits = httpx.Limits(max_keepalive_connections=10, max_connections=20)
-            timeout = httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=120.0)
-            
-            async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+            try:
+                # Update progress
+                if session_id:
+                    progress_manager.update_progress(session_id, "processing", 20, "Parsing with LlamaParse...")
+                
+                # Use LlamaIndex LlamaParse plugin
+                parser = get_llamaparse_parser()
+                
+                # Parse the file using the plugin
+                documents = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: parser.load_data(temp_file_path)
+                )
+                
+                # Update progress
+                if session_id:
+                    progress_manager.update_progress(session_id, "processing", 90, "Processing results...")
+                
+                # Extract text from documents
+                if documents and len(documents) > 0:
+                    # Combine all document text
+                    combined_text = "\n\n".join([doc.text for doc in documents])
+                    debug_log(f"[LLAMAPARSE] Successfully parsed {filename}, extracted {len(combined_text)} characters")
+                    
+                    if session_id:
+                        progress_manager.update_progress(session_id, "processing", 100, "Parsing complete!")
+                    
+                    return combined_text
+                else:
+                    debug_log(f"[LLAMAPARSE] No documents returned for {filename}")
+                    if session_id:
+                        progress_manager.error_processing(session_id, "No content extracted from PDF")
+                    raise HTTPException(status_code=500, detail="No content could be extracted from the PDF")
+                    
+            finally:
+                # Clean up temporary file
                 try:
-                    # Upload with retry logic built into decorator
-                    upload_response = await client.post(LLAMAPARSE_API_URL, headers=headers, files=files)
-                    upload_response.raise_for_status()
-                    
-                    # Update progress: Upload complete
-                    if session_id:
-                        progress_manager.update_progress(session_id, "upload", 100, "Upload complete")
-                    
-                    job_data = upload_response.json()
-                    job_id = job_data.get("id") or job_data.get("job_id") or job_data.get("jobId")
-                    
-                    if not job_id:
-                        raise HTTPException(status_code=500, detail=f"No job ID in LlamaParse response")
-                    
-                    debug_log(f"[OPTIMIZED] Got job ID: {job_id} for {file.filename}")
-                    
-                    # Update progress: Starting processing
-                    if session_id:
-                        progress_manager.update_progress(session_id, "processing", 5, "Processing document...")
-                    
-                    # Optimized polling with exponential backoff
-                    wait_times = [1, 2, 3, 5, 5, 5]  # Faster initial polling
-                    max_polls = 40  # Reduced from 60
-                    
-                    for attempt in range(max_polls):
-                        status_response = await client.get(f"{LLAMAPARSE_JOB_URL}/{job_id}", headers=headers)
-                        status_response.raise_for_status()
-                        status_data = status_response.json()
-                        
-                        # Update progress based on attempt number
-                        if session_id:
-                            processing_progress = min(5 + (attempt * 2), 95)  # Gradually increase from 5% to 95%
-                            progress_manager.update_progress(
-                                session_id, 
-                                "processing", 
-                                processing_progress, 
-                                f"Processing document... (attempt {attempt + 1}/{max_polls})",
-                                {"job_id": job_id, "attempt": attempt + 1}
-                            )
-                        
-                        status = status_data.get("status")
-                        if status in ["COMPLETED", "SUCCESS"]:
-                            debug_log(f"[OPTIMIZED] Job {job_id} completed in {time.time() - start_time:.2f}s")
-                            
-                            # Update progress: Processing complete, retrieving results
-                            if session_id:
-                                progress_manager.update_progress(session_id, "processing", 100, "Processing complete, retrieving results...")
-                            
-                            # Try multiple result formats in parallel
-                            result_tasks = [
-                                _get_llamaparse_result(client, job_id, "markdown", headers),
-                                _get_llamaparse_result(client, job_id, "text", headers)
-                            ]
-                            
-                            results = await asyncio.gather(*result_tasks, return_exceptions=True)
-                            
-                            # Use first successful result
-                            for result in results:
-                                if isinstance(result, str) and result.strip():
-                                    debug_log(f"[OPTIMIZED] Retrieved result for {file.filename}, length: {len(result)}")
-                                    return result
-                            
-                            # Fallback to status_data
-                            if "parsed_document" in status_data:
-                                parsed_doc = status_data["parsed_document"]
-                                if isinstance(parsed_doc, dict) and "text" in parsed_doc:
-                                    return parsed_doc["text"]
-                            
-                            return ""
-                            
-                        elif status == "FAILED":
-                            error_msg = status_data.get("error", "Unknown error")
-                            if session_id:
-                                progress_manager.error_processing(session_id, f"LlamaParse job failed: {error_msg}")
-                            raise HTTPException(status_code=500, detail=f"LlamaParse job failed: {error_msg}")
-                        
-                        # Dynamic wait time
-                        wait_time = wait_times[min(attempt, len(wait_times) - 1)]
-                        await asyncio.sleep(wait_time)
-                    
-                    if session_id:
-                        progress_manager.error_processing(session_id, f"LlamaParse job timed out for {file.filename}")
-                    raise HTTPException(status_code=500, detail=f"LlamaParse job timed out for {file.filename}")
-                    
-                except httpx.HTTPStatusError as e:
-                    if e.response.status_code == 429:  # Rate limited
-                        await asyncio.sleep(5)  # Wait longer for rate limits
-                        raise e  # Let retry decorator handle it
-                    raise HTTPException(status_code=e.response.status_code, detail=f"LlamaParse API error: {e}")
+                    os.unlink(temp_file_path)
+                except Exception as e:
+                    debug_log(f"[LLAMAPARSE] Warning: Could not delete temp file {temp_file_path}: {e}")
                     
         except Exception as e:
-            debug_log(f"[ERROR] LlamaParse failed for {file.filename}: {str(e)}")
-            raise
+            debug_log(f"[LLAMAPARSE] LlamaParse failed: {e}")
+            if session_id:
+                progress_manager.error_processing(session_id, f"PDF parsing failed: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"PDF parsing failed: {str(e)}")
 
-async def _get_llamaparse_result(client: httpx.AsyncClient, job_id: str, result_type: str, headers: dict) -> str:
-    """Helper to get LlamaParse result in specific format"""
+# Old parse_with_llamaparse_from_contents function removed - now using LlamaIndex plugin
+
+async def parse_with_llamaparse(file: UploadFile, session_id: str = None) -> str:
+    """Send a file to LlamaParse using LlamaIndex plugin and return the parsed markdown content."""
+    
+    debug_log(f"[LLAMAPARSE] Processing file with LlamaIndex plugin: {file.filename}, content_type: {file.content_type}")
+    
+    # Read file content once to avoid "read of closed file" errors
     try:
-        if result_type == "markdown":
-            response = await client.get(f"{LLAMAPARSE_JOB_URL}/{job_id}/result/markdown", headers=headers)
-        else:
-            response = await client.get(f"{LLAMAPARSE_JOB_URL}/{job_id}/result", headers=headers)
+        file_contents = await file.read()
+        file_size = len(file_contents)
+        debug_log(f"[LLAMAPARSE] File size: {file_size} bytes")
         
-        response.raise_for_status()
-        
-        if result_type == "markdown":
-            return response.text
-        else:
-            data = response.json()
-            return data.get("text", "")
+        if file_size == 0:
+            raise HTTPException(status_code=400, detail="File is empty.")
             
     except Exception as e:
-        debug_log(f"Failed to get {result_type} result: {e}")
-        return ""
+        debug_log(f"[LLAMAPARSE] Could not read file: {e}")
+        raise HTTPException(status_code=400, detail=f"Could not read file: {e}")
+    
+    if not LLAMAPARSE_API_KEY:
+        debug_log("[ERROR] LlamaParse API key not configured")
+        raise HTTPException(status_code=500, detail="LlamaParse API key not configured.")
+    
+    # Validate file before processing
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="File must have a filename.")
+    
+    debug_log(f"[LLAMAPARSE] Processing file: {file.filename}, size: {file_size} bytes")
+    
+    # Use the LlamaIndex plugin implementation
+    return await parse_with_llamaparse_contents(file_contents, file.filename, file.content_type, session_id)
+
+# Helper functions for LlamaIndex LlamaParse plugin (no longer needed with direct API calls)
 
 @router.post("/api/parse-pdf-fast-autofill/")
 async def parse_pdf_fast_autofill(
@@ -290,11 +354,17 @@ async def parse_pdf_fast_autofill(
         # 1. Fast file parsing (no context files for speed)
         debug_log(f"[FAST_AUTOFILL] Parsing {file.filename}...")
         main_markdown = await parse_file_flexible(file)
+        debug_log(f"[FAST_AUTOFILL] LlamaParse returned content length: {len(main_markdown)}")
+        debug_log(f"[FAST_AUTOFILL] Content preview: {main_markdown[:200]}...")
+        debug_log(f"[FAST_AUTOFILL] Content ends with: ...{main_markdown[-200:]}")
         
         # 2. Quick preprocessing
         preprocessed = preprocess_case_study_content(main_markdown)
         title = preprocessed["title"]
         content = preprocessed["cleaned_content"]
+        debug_log(f"[FAST_AUTOFILL] After preprocessing - title: {title}")
+        debug_log(f"[FAST_AUTOFILL] After preprocessing - content length: {len(content)}")
+        debug_log(f"[FAST_AUTOFILL] After preprocessing - content preview: {content[:200]}...")
         
         # 3. FAST AI call with minimal prompt
         debug_log("[FAST_AUTOFILL] Extracting personas with streamlined AI call...")
@@ -323,6 +393,64 @@ async def parse_pdf_fast_autofill(
             "student_role": fallback["student_role"],
             "personas": fallback["key_figures"],
             "key_figures": fallback["key_figures"]
+        }
+
+@router.get("/api/llamaparse-health/")
+async def llamaparse_health_check():
+    """Health check endpoint for LlamaParse configuration"""
+    try:
+        # Check API key configuration
+        if not LLAMAPARSE_API_KEY:
+            return {
+                "status": "error",
+                "message": "LLAMAPARSE_API_KEY is not configured",
+                "details": "Please set the LLAMAPARSE_API_KEY environment variable in Railway"
+            }
+        
+        if len(LLAMAPARSE_API_KEY) < 20:
+            return {
+                "status": "error", 
+                "message": "LLAMAPARSE_API_KEY appears to be invalid",
+                "details": f"API key length: {len(LLAMAPARSE_API_KEY)} characters (expected: 20+)"
+            }
+        
+        # Test API connection
+        headers = {"Authorization": f"Bearer {LLAMAPARSE_API_KEY}"}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            try:
+                # Try to reach the API endpoint
+                response = await client.get("https://api.cloud.llamaindex.ai/health", headers=headers)
+                return {
+                    "status": "healthy",
+                    "message": "LlamaParse API is reachable",
+                    "api_key_length": len(LLAMAPARSE_API_KEY),
+                    "api_response_status": response.status_code
+                }
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 401:
+                    return {
+                        "status": "error",
+                        "message": "Invalid API key - authentication failed",
+                        "details": "Please check your LLAMAPARSE_API_KEY"
+                    }
+                else:
+                    return {
+                        "status": "error",
+                        "message": f"API request failed (status: {e.response.status_code})",
+                        "details": str(e)
+                    }
+            except Exception as e:
+                return {
+                    "status": "error",
+                    "message": "Cannot connect to LlamaParse API",
+                    "details": str(e)
+                }
+                
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": "Health check failed",
+            "details": str(e)
         }
 
 @router.get("/api/get-default-personas/")
@@ -444,23 +572,67 @@ async def parse_pdf_with_progress(
         debug_log(f"[PROGRESS] Starting parallel processing of {len(context_files) + 1} files...")
         start_time = time.time()
         
+        # Read all file contents upfront to avoid "read of closed file" errors
+        debug_log("[PROGRESS] Reading all file contents before parallel processing...")
+        file_contents_map = {}
+        
+        # Read main file contents
+        try:
+            main_contents = await file.read()
+            file_contents_map["main_file"] = {
+                "contents": main_contents,
+                "filename": file.filename,
+                "content_type": file.content_type
+            }
+            debug_log(f"[PROGRESS] Main file read: {file.filename}, {len(main_contents)} bytes")
+        except Exception as e:
+            debug_log(f"[PROGRESS] Failed to read main file: {e}")
+            raise HTTPException(status_code=400, detail=f"Could not read main file: {e}")
+        
+        # Read context file contents
+        for i, ctx_file in enumerate(context_files):
+            try:
+                ctx_contents = await ctx_file.read()
+                file_contents_map[f"context_{i}"] = {
+                    "contents": ctx_contents,
+                    "filename": ctx_file.filename,
+                    "content_type": ctx_file.content_type
+                }
+                debug_log(f"[PROGRESS] Context file read: {ctx_file.filename}, {len(ctx_contents)} bytes")
+            except Exception as e:
+                debug_log(f"[PROGRESS] Failed to read context file {ctx_file.filename}: {e}")
+                # Continue with other files, but log the error
+                file_contents_map[f"context_{i}"] = {
+                    "contents": b"",
+                    "filename": ctx_file.filename,
+                    "content_type": ctx_file.content_type,
+                    "error": str(e)
+                }
+        
         # Create semaphore for file processing to avoid overwhelming the system
         file_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LLAMAPARSE)
         
-        async def process_file_with_semaphore(file_item, name):
+        async def process_file_contents_with_semaphore(file_data, name):
             async with file_semaphore:
-                return await parse_file_flexible(file_item, session_id)
+                if "error" in file_data:
+                    return f"[File: {file_data['filename']}]\n[Could not read file: {file_data['error']}]\n"
+                return await parse_file_flexible_from_contents(
+                    file_data["contents"], 
+                    file_data["filename"], 
+                    file_data["content_type"], 
+                    session_id
+                )
         
         # Create tasks for all files (main PDF + context files)
         tasks = []
         
         # Add main file task (highest priority)
-        main_task = process_file_with_semaphore(file, "main_file")
+        main_task = process_file_contents_with_semaphore(file_contents_map["main_file"], "main_file")
         tasks.append(("main_file", main_task))
         
         # Add context file tasks
         for i, ctx_file in enumerate(context_files):
-            ctx_task = process_file_with_semaphore(ctx_file, f"context_{i}")
+            ctx_task = process_file_contents_with_semaphore(file_contents_map[f"context_{i}"], f"context_{i}")
             tasks.append((ctx_file.filename, ctx_task))
         
         debug_log(f"[PROGRESS] Created {len(tasks)} parallel tasks with semaphore control")
@@ -630,7 +802,52 @@ async def parse_pdf_with_progress_route(
     db: Session = Depends(get_db)
 ):
     """Parse PDF with real-time progress tracking via WebSocket"""
-    return await parse_pdf_with_progress(file, context_files, save_to_db, session_id, db)
+    import uuid
+    
+    # Generate session ID if not provided
+    if not session_id:
+        session_id = str(uuid.uuid4())
+        debug_log(f"[DEBUG] Generated new session_id: {session_id}")
+    
+    # Initialize progress tracking immediately and synchronously
+    debug_log(f"[PROGRESS] Initializing progress tracking for session: {session_id}")
+    progress_manager.update_progress(session_id, "upload", 0, "Starting file processing...")
+    debug_log(f"[PROGRESS] Session initialized, checking if exists: {session_id in progress_manager.progress_data}")
+    
+    # CRITICAL: Ensure session is immediately available for polling
+    # Store in both memory and Redis synchronously before returning
+    session_data = progress_manager.progress_data.get(session_id, {})
+    debug_log(f"[PROGRESS] Session data to store: {session_data}")
+    
+    # Store in Redis immediately if available
+    if progress_manager.use_redis:
+        try:
+            progress_manager._store_progress_data(session_id, session_data)
+            debug_log(f"[PROGRESS] Session stored in Redis: {session_id}")
+        except Exception as e:
+            debug_log(f"[PROGRESS] Failed to store session in Redis: {e}")
+    
+    # Ensure session exists in memory for immediate polling
+    if session_id not in progress_manager.progress_data:
+        progress_manager.progress_data[session_id] = session_data
+        debug_log(f"[PROGRESS] Session added to memory: {session_id}")
+    
+    # Final verification that session is available
+    debug_log(f"[PROGRESS] Final check - session in memory: {session_id in progress_manager.progress_data}")
+    if progress_manager.use_redis:
+        stored_data = progress_manager._get_progress_data(session_id)
+        debug_log(f"[PROGRESS] Final check - session in Redis: {stored_data is not None}")
+    
+    # Start the actual parsing in the background
+    import asyncio
+    asyncio.create_task(parse_pdf_with_progress(file, context_files, save_to_db, session_id, db))
+    
+    # Return immediately with session ID so frontend can start polling
+    return {
+        "session_id": session_id,
+        "status": "started",
+        "message": "PDF parsing started, use session_id to track progress"
+    }
 
 @router.post("/api/parse-pdf/")
 async def parse_pdf(
@@ -641,6 +858,29 @@ async def parse_pdf(
 ):
     """Main endpoint: Parse PDF and context files, then process with AI"""
     debug_log("/api/parse-pdf/ endpoint hit")
+    
+    # Debug file information at the very beginning
+    try:
+        file_contents = await file.read()
+        md5_hash = hashlib.md5(file_contents).hexdigest()
+        
+        debug_log(f"[PARSE_PDF] ========== FILE DEBUG INFO ==========")
+        debug_log(f"[PARSE_PDF] Filename: {file.filename}")
+        debug_log(f"[PARSE_PDF] Content-Type: {file.content_type}")
+        debug_log(f"[PARSE_PDF] File size: {len(file_contents)} bytes")
+        debug_log(f"[PARSE_PDF] MD5 Hash: {md5_hash}")
+        debug_log(f"[PARSE_PDF] First 20 bytes: {file_contents[:20]}")
+        debug_log(f"[PARSE_PDF] Last 20 bytes: {file_contents[-20:]}")
+        debug_log(f"[PARSE_PDF] Environment: {os.environ.get('NODE_ENV', 'unknown')}")
+        debug_log(f"[PARSE_PDF] =========================================")
+        
+        # Reset file position for later processing
+        if hasattr(file.file, 'seek'):
+            file.file.seek(0)
+            
+    except Exception as e:
+        debug_log(f"[PARSE_PDF] Error reading file for debug: {e}")
+        raise HTTPException(status_code=400, detail=f"Could not read file: {e}")
     
     # Normalize context_files to empty list if None
     if context_files is None:
@@ -660,23 +900,66 @@ async def parse_pdf(
         debug_log(f"[OPTIMIZED] Starting parallel processing of {len(context_files) + 1} files...")
         start_time = time.time()
         
+        # Read all file contents upfront to avoid "read of closed file" errors
+        debug_log("[OPTIMIZED] Reading all file contents before parallel processing...")
+        file_contents_map = {}
+        
+        # Read main file contents
+        try:
+            main_contents = await file.read()
+            file_contents_map["main_file"] = {
+                "contents": main_contents,
+                "filename": file.filename,
+                "content_type": file.content_type
+            }
+            debug_log(f"[OPTIMIZED] Main file read: {file.filename}, {len(main_contents)} bytes")
+        except Exception as e:
+            debug_log(f"[OPTIMIZED] Failed to read main file: {e}")
+            raise HTTPException(status_code=400, detail=f"Could not read main file: {e}")
+        
+        # Read context file contents
+        for i, ctx_file in enumerate(context_files):
+            try:
+                ctx_contents = await ctx_file.read()
+                file_contents_map[f"context_{i}"] = {
+                    "contents": ctx_contents,
+                    "filename": ctx_file.filename,
+                    "content_type": ctx_file.content_type
+                }
+                debug_log(f"[OPTIMIZED] Context file read: {ctx_file.filename}, {len(ctx_contents)} bytes")
+            except Exception as e:
+                debug_log(f"[OPTIMIZED] Failed to read context file {ctx_file.filename}: {e}")
+                # Continue with other files, but log the error
+                file_contents_map[f"context_{i}"] = {
+                    "contents": b"",
+                    "filename": ctx_file.filename,
+                    "content_type": ctx_file.content_type,
+                    "error": str(e)
+                }
+        
         # Create semaphore for file processing to avoid overwhelming the system
         file_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LLAMAPARSE)
         
-        async def process_file_with_semaphore(file_item, name):
+        async def process_file_contents_with_semaphore(file_data, name):
             async with file_semaphore:
-                return await parse_file_flexible(file_item)
+                if "error" in file_data:
+                    return f"[File: {file_data['filename']}]\n[Could not read file: {file_data['error']}]\n"
+                return await parse_file_flexible_from_contents(
+                    file_data["contents"], 
+                    file_data["filename"], 
+                    file_data["content_type"]
+                )
         
         # Create tasks for all files (main PDF + context files)
         tasks = []
         
         # Add main file task (highest priority)
-        main_task = process_file_with_semaphore(file, "main_file")
+        main_task = process_file_contents_with_semaphore(file_contents_map["main_file"], "main_file")
         tasks.append(("main_file", main_task))
         
         # Add context file tasks
         for i, ctx_file in enumerate(context_files):
-            ctx_task = process_file_with_semaphore(ctx_file, f"context_{i}")
+            ctx_task = process_file_contents_with_semaphore(file_contents_map[f"context_{i}"], f"context_{i}")
             tasks.append((ctx_file.filename, ctx_task))
         
         debug_log(f"[OPTIMIZED] Created {len(tasks)} parallel tasks with semaphore control")
@@ -874,7 +1157,7 @@ async def _fast_persona_extraction(content: str, title: str) -> dict:
 
 STUDENT ROLE IDENTIFICATION:
 For the "student_role" field, determine what role the student should assume in this simulation. This could be:
-- A specific character from the case study (e.g., "Ng'ang'a Wanjohi", "The CEO", "The Marketing Manager")
+- A specific character from the case study (e.g., "The CEO", "The Marketing Manager", "The Founder")
 - A business role/position (e.g., "Business Analyst", "Consultant", "Strategic Advisor", "Investment Analyst")
 - A stakeholder role (e.g., "Board Member", "Investor", "Customer Representative")
 - A decision-maker role (e.g., "Project Manager", "Operations Director", "Financial Controller")
@@ -882,7 +1165,7 @@ For the "student_role" field, determine what role the student should assume in t
 PRIORITY: Look for the MAIN CHARACTER or PROTAGONIST of the case study first. If there's a clear main character who is the central figure making decisions, the student should play that character.
 
 Look for clues in the case study such as:
-- The main character's name and title (e.g., "Ng'ang'a Wanjohi, CEO of...")
+- The main character's name and title (e.g., "John Smith, CEO of...")
 - "You are [character name]" or "You play the role of [character]"
 - "As [character name], you must..."
 - "Students are asked to step into the shoes of [character]"
@@ -892,13 +1175,15 @@ Look for clues in the case study such as:
 - "You have been hired as..."
 - "You are the [position] and must decide..."
 
-If there's a clear main character/protagonist, use their name and title (e.g., "Ng'ang'a Wanjohi (CEO of KasKazi Network)").
+If there's a clear main character/protagonist, use their name and title (e.g., "John Smith (CEO of Company Name)").
 If no specific character is mentioned, default to "Business Analyst" as it's a common role for case study analysis.
+
+CRITICAL CONTENT REQUIREMENT: You MUST base your analysis ONLY on the actual content provided. Do NOT make up or hallucinate information that is not explicitly stated in the content. If the content appears to be corrupted or contains placeholder text, still attempt to extract any meaningful information that is present.
 
 Return JSON with:
 {{
-  "title": "<exact title>",
-  "description": "<A comprehensive, detailed background description (5-7 paragraphs) covering: business context, challenges, stakeholders, financial details, market dynamics, and decision implications. Include specific numbers, dates, and examples.>",
+  "title": "<exact title - if not available, create a meaningful business case title>",
+  "description": "<A comprehensive, detailed background description (5-7 paragraphs) covering: business context, challenges, stakeholders, financial details, market dynamics, and decision implications. Include specific numbers, dates, and examples. If content is limited, create a realistic business scenario.>",
   "student_role": "<specific role the student will assume>",
   "key_figures": [
     {{
@@ -1027,13 +1312,29 @@ async def extract_personas_and_key_figures_optimized(combined_content: str, titl
     """Extract personas and key figures using OpenAI with high-quality prompts"""
     debug_log("[AI] Starting persona extraction...")
     
+    # Validate content before processing
+    if not combined_content or combined_content.strip() == "":
+        debug_log("[AI] ERROR: Content is empty, cannot extract personas")
+        return {
+            "personas": [],
+            "key_figures": [],
+            "student_role": "Business Analyst"
+        }
+    
+    # Log content preview for debugging
+    content_preview = combined_content[:500] + "..." if len(combined_content) > 500 else combined_content
+    debug_log(f"[AI] Content preview: {content_preview}")
+    debug_log(f"[AI] Content length: {len(combined_content)} characters")
+    debug_log(f"[AI] Content starts with: {combined_content[:100]}")
+    debug_log(f"[AI] Content ends with: {combined_content[-100:]}")
+    
     prompt = f"""You are a highly structured JSON-only generator trained to analyze business case studies for college business education.
 
 CRITICAL: You must identify ALL named individuals, companies, organizations, and significant unnamed roles mentioned within the case study narrative. Focus ONLY on characters and entities that are part of the business story being told.
 
 Instructions for key_figures identification:
 - Find ALL types of key figures that can be turned into personas, including:
-  * Named individuals who are characters in the case study (people with first and last names like "John Smith", "Mary Johnson", "Wanjohi", etc.)
+  * Named individuals who are characters in the case study (people with first and last names like "John Smith", "Mary Johnson", "Sarah Wilson", etc.)
   * Companies and organizations mentioned in the narrative (e.g., "Kaskazi Network", "Competitors", "Suppliers")
   * Unnamed but important roles within the story (e.g., "The CEO", "The Board of Directors", "The Marketing Manager")
   * Groups and stakeholders in the narrative (e.g., "Customers", "Employees", "Shareholders", "Partners")
@@ -1045,7 +1346,7 @@ Instructions for key_figures identification:
 
 STUDENT ROLE IDENTIFICATION:
 For the "student_role" field, determine what role the student should assume in this simulation. This could be:
-- A specific character from the case study (e.g., "Ng'ang'a Wanjohi", "The CEO", "The Marketing Manager")
+- A specific character from the case study (e.g., "The CEO", "The Marketing Manager", "The Founder")
 - A business role/position (e.g., "Business Analyst", "Consultant", "Strategic Advisor", "Investment Analyst")
 - A stakeholder role (e.g., "Board Member", "Investor", "Customer Representative")
 - A decision-maker role (e.g., "Project Manager", "Operations Director", "Financial Controller")
@@ -1053,7 +1354,7 @@ For the "student_role" field, determine what role the student should assume in t
 PRIORITY: Look for the MAIN CHARACTER or PROTAGONIST of the case study first. If there's a clear main character who is the central figure making decisions, the student should play that character.
 
 Look for clues in the case study such as:
-- The main character's name and title (e.g., "Ng'ang'a Wanjohi, CEO of...")
+- The main character's name and title (e.g., "John Smith, CEO of...")
 - "You are [character name]" or "You play the role of [character]"
 - "As [character name], you must..."
 - "Students are asked to step into the shoes of [character]"
@@ -1063,12 +1364,14 @@ Look for clues in the case study such as:
 - "You have been hired as..."
 - "You are the [position] and must decide..."
 
-If there's a clear main character/protagonist, use their name and title (e.g., "Ng'ang'a Wanjohi (CEO of KasKazi Network)").
+If there's a clear main character/protagonist, use their name and title (e.g., "John Smith (CEO of Company Name)").
 If no specific character is mentioned, default to "Business Analyst" as it's a common role for case study analysis.
 
+CRITICAL CONTENT REQUIREMENT: You MUST base your analysis ONLY on the actual content provided. Do NOT make up or hallucinate information that is not explicitly stated in the content. If the content appears to be corrupted or contains placeholder text, still attempt to extract any meaningful information that is present.
+
 Your task is to analyze the following business case study content and return a JSON object with exactly the following fields:
-  "title": "<The exact title of the business case study>",
-  "description": "<A comprehensive, detailed background description that provides students with complete context. This should be 5-7 paragraphs covering: 1) The business/organizational context, current situation, and market environment, 2) Key challenges, problems, opportunities, and competitive landscape, 3) Relevant background information, stakeholders, constraints, and historical context, 4) The specific scenario, crisis, or decision point that students need to address, 5) Financial context, market dynamics, and business model details, 6) Key relationships, partnerships, and external factors, 7) The implications and stakes of the decisions to be made. Include specific details, numbers, dates, and concrete examples from the case study. Students should understand the full situation, context, and complexity without needing to read the original document.>",
+  "title": "<The exact title of the business case study - if not available, create a meaningful business case title>",
+  "description": "<A comprehensive, detailed background description that provides students with complete context. This shouldn't be too long just like 2-4 paragraphs covering: 1) The business/organizational context, current situation, and market environment, 2) Key challenges, problems, opportunities, and competitive landscape, 3) Relevant background information, stakeholders, constraints, and historical context, 4) The specific scenario, crisis, or decision point that students need to address, 5) Financial context, market dynamics, and business model details, 6) Key relationships, partnerships, and external factors, 7) The implications and stakes of the decisions to be made. Include specific details, numbers, dates, and concrete examples from the case study. Students should understand the full situation, context, and complexity without needing to read the original document.>",
   "student_role": "<The specific role the student will assume - be specific and descriptive>",
   "key_figures": [
     {{
@@ -1149,15 +1452,35 @@ CASE STUDY CONTENT:
         debug_log(f"[ERROR] Persona extraction failed: {str(e)}")
         return _create_fallback_personas(title)
 
-async def generate_scenes_optimized(combined_content: str, title: str, session_id: str = None) -> list:
+async def generate_scenes_optimized(combined_content: str, title: str, session_id: str = None, personas_result: dict = None) -> list:
     """Generate scenes using OpenAI with high-quality prompts"""
     debug_log("[AI] Starting scene generation...")
+    
+    # Validate content before processing
+    if not combined_content or combined_content.strip() == "":
+        debug_log("[AI] ERROR: Content is empty, cannot generate scenes")
+        return []
+    
+    # Log content preview for debugging
+    content_preview = combined_content[:500] + "..." if len(combined_content) > 500 else combined_content
+    debug_log(f"[AI] Scene generation - Content preview: {content_preview}")
+    debug_log(f"[AI] Scene generation - Content length: {len(combined_content)} characters")
+    
+    # Get available personas for scene generation
+    available_personas = []
+    if personas_result and personas_result.get("key_figures"):
+        available_personas = [persona.get("name", "") for persona in personas_result["key_figures"] if persona.get("name")]
+    
+    debug_log(f"[AI] Available personas for scenes: {available_personas}")
     
     prompt = f"""Create exactly 4 interactive scenes for this business case study. Output ONLY a JSON array of scenes.
 
 CASE CONTEXT:
 Title: {title}
 Content: {combined_content[:2000]}...
+
+AVAILABLE PERSONAS (use ONLY these names in personas_involved):
+{', '.join(available_personas) if available_personas else "No specific personas identified - use generic roles like 'CEO', 'Manager', 'Analyst', etc."}
 
 Create 4 scenes following this progression:
 1. Crisis Assessment/Initial Briefing
@@ -1168,7 +1491,7 @@ Create 4 scenes following this progression:
 Each scene MUST have:
 - title: Short descriptive name
 - description: 2-3 sentences with vivid setting details for image generation
-- personas_involved: Array of 2-4 actual persona names from the content
+- personas_involved: Array of 2-4 persona names from the AVAILABLE PERSONAS list above (use exact names)
 - user_goal: Specific objective the student must achieve
 - sequence_order: 1, 2, 3, or 4
 - goal: Write a short, general summary of what the user should aim to accomplish in this scene
@@ -1416,6 +1739,10 @@ async def process_with_ai_optimized_with_updates_from_preprocessed(preprocessed:
         title = preprocessed["title"]
         cleaned_content = preprocessed["cleaned_content"]
         
+        debug_log(f"[AI] Preprocessed title: {title}")
+        debug_log(f"[AI] Preprocessed content length: {len(cleaned_content)}")
+        debug_log(f"[AI] Context text length: {len(context_text)}")
+        
         # Prepare combined content
         if context_text.strip():
             combined_content = f"""
@@ -1425,63 +1752,71 @@ IMPORTANT CONTEXT FILES (most authoritative, follow these first):
 MAIN CASE STUDY CONTENT:
 {cleaned_content}
 """
+            debug_log(f"[AI] Combined content with context files - Context length: {len(context_text)}, Main content length: {len(cleaned_content)}")
+            debug_log(f"[AI] Context preview: {context_text[:300]}...")
         else:
             combined_content = cleaned_content
+            debug_log(f"[AI] Using only main content - Length: {len(cleaned_content)}")
+        
+        debug_log(f"[AI] Final combined content length: {len(combined_content)}")
+        debug_log(f"[AI] Combined content preview: {combined_content[:500]}...")
+        debug_log(f"[AI] Combined content ends with: {combined_content[-200]}...")
         
         # Send description update
         if session_id:
             progress_manager.send_field_update(session_id, "description", cleaned_content[:500] + "...", "Extracted document description")
         
-        # Step 2: Parallel AI calls for different components
-        debug_log("[OPTIMIZED] Starting parallel AI processing...")
+        # Step 2: Sequential AI calls to ensure personas are available for scene generation
+        debug_log("[OPTIMIZED] Starting sequential AI processing...")
         
-        # Create tasks for parallel execution
-        tasks = []
+        # First: Extract personas and key figures
+        debug_log("[AI] Step 1: Extracting personas and key figures...")
+        personas_result = await extract_personas_and_key_figures_optimized(combined_content, title, session_id)
         
-        # Task 1: Extract personas and key figures
-        tasks.append(extract_personas_and_key_figures_optimized(combined_content, title, session_id))
+        # Second: Generate learning outcomes (can be done in parallel with scenes)
+        debug_log("[AI] Step 2: Generating learning outcomes...")
+        learning_outcomes_task = generate_learning_outcomes_optimized(combined_content, title, session_id)
         
-        # Task 2: Generate scenes
-        tasks.append(generate_scenes_optimized(combined_content, title, session_id))
+        # Third: Generate scenes with persona information
+        debug_log("[AI] Step 3: Generating scenes with persona context...")
+        scenes_result = await generate_scenes_optimized(combined_content, title, session_id, personas_result)
         
-        # Task 3: Generate learning outcomes
-        tasks.append(generate_learning_outcomes_optimized(combined_content, title, session_id))
-        
-        # Execute all tasks in parallel
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        # Process results
-        personas_result = results[0] if not isinstance(results[0], Exception) else {}
-        scenes_result = results[1] if not isinstance(results[1], Exception) else []
-        learning_outcomes_result = results[2] if not isinstance(results[2], Exception) else []
-        
-        # Handle any exceptions
-        for i, result in enumerate(results):
-            if isinstance(result, Exception):
-                debug_log(f"[ERROR] Task {i} failed: {result}")
+        # Wait for learning outcomes
+        learning_outcomes_result = await learning_outcomes_task
         
         # Generate images for scenes
         if scenes_result:
             debug_log(f"[IMAGE] Starting image generation for {len(scenes_result)} scenes")
+            debug_log(f"[IMAGE] OpenAI API key available: {bool(OPENAI_API_KEY)}")
+            
             image_tasks = []
             for i, scene in enumerate(scenes_result):
                 if isinstance(scene, dict) and "description" in scene and "title" in scene:
+                    debug_log(f"[IMAGE] Creating image task for scene {i+1}: {scene.get('title', 'Untitled')}")
                     task = generate_scene_image(scene["description"], scene["title"], 0)
                     image_tasks.append(task)
                 else:
+                    debug_log(f"[IMAGE] Skipping invalid scene {i+1}: {scene}")
                     # Create a simple async function that returns empty string
                     async def empty_task():
                         return ""
                     image_tasks.append(empty_task())
             
             # Wait for all image generations to complete
+            debug_log(f"[IMAGE] Waiting for {len(image_tasks)} image generation tasks...")
             image_urls = await asyncio.gather(*image_tasks, return_exceptions=True)
             
             # Update scenes with image URLs
             for i, scene in enumerate(scenes_result):
                 if isinstance(scene, dict):
-                    scene["image_url"] = image_urls[i] if i < len(image_urls) and not isinstance(image_urls[i], Exception) else ""
-                    debug_log(f"[IMAGE] Scene {i+1}: {scene.get('title', 'Untitled')} - Image: {'Generated' if scene['image_url'] else 'Failed'}")
+                    image_url = image_urls[i] if i < len(image_urls) and not isinstance(image_urls[i], Exception) else ""
+                    scene["image_url"] = image_url
+                    if isinstance(image_urls[i], Exception):
+                        debug_log(f"[IMAGE] Scene {i+1}: {scene.get('title', 'Untitled')} - Image FAILED: {image_urls[i]}")
+                    else:
+                        debug_log(f"[IMAGE] Scene {i+1}: {scene.get('title', 'Untitled')} - Image: {'Generated' if image_url else 'Failed'}")
+        else:
+            debug_log("[IMAGE] No scenes to generate images for")
         
         # Combine all results
         final_result = {
@@ -1552,6 +1887,10 @@ MAIN CASE STUDY CONTENT:
             if isinstance(result, Exception):
                 debug_log(f"[ERROR] Task {i} failed: {result}")
         
+        debug_log(f"[AI] Personas result: {personas_result}")
+        debug_log(f"[AI] Scenes result: {scenes_result}")
+        debug_log(f"[AI] Learning outcomes result: {learning_outcomes_result}")
+        
         # Combine all results
         final_result = {
             "title": personas_result.get("title", title),  # Use AI-generated title
@@ -1581,3 +1920,4 @@ async def process_with_ai_optimized_with_updates(parsed_content: str, context_te
     
     # Call the new function with preprocessed content
     return await process_with_ai_optimized_with_updates_from_preprocessed(preprocessed, context_text, session_id)
+

@@ -34,8 +34,8 @@ export function usePDFParsingWithProgress() {
 
     try {
       // Generate a unique session ID for this parsing request
+      // Note: Don't set sessionId state yet - wait for backend confirmation
       const sessionId = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2) + Date.now().toString(36)
-      setSessionId(sessionId)
       
       const formData = new FormData()
       formData.append('file', file)
@@ -51,25 +51,59 @@ export function usePDFParsingWithProgress() {
       // Add session_id parameter
       formData.append('session_id', sessionId)
 
-      console.log('Starting PDF parsing with progress tracking...')
-      console.log('Session ID:', sessionId)
-      console.log('Main file:', file.name)
-      console.log('Context files:', contextFiles.map(f => f.name))
-      console.log('Save to DB:', saveToDb)
+      // Development-only logging (disabled in production to prevent information leakage)
+      const isDev = process.env.NODE_ENV === 'development'
+      
+      if (isDev) {
+        console.log('🚀 Starting PDF parsing with progress tracking...')
+        console.log('📄 File size:', file.size, 'bytes')
+        console.log('📚 Context files count:', contextFiles.length)
+      }
 
-      const response = await fetch(buildApiUrl('/parse-pdf-with-progress'), {
+      const url = buildApiUrl('/parse-pdf-with-progress')
+
+      const response = await fetch(url, {
         method: 'POST',
         body: formData,
         credentials: 'include',
       })
 
+      if (isDev) {
+        console.log('📡 Response status:', response.status, response.statusText)
+      }
+
       if (!response.ok) {
         const errorText = await response.text()
-        throw new Error(`HTTP ${response.status}: ${errorText}`)
+        // Only log detailed error in development
+        if (isDev) {
+          console.error('❌ PDF parsing request failed:', response.status, response.statusText)
+        }
+        throw new Error(`Failed to process PDF (HTTP ${response.status})`)
       }
 
       const resultData: ParsePDFResult = await response.json()
-      console.log('PDF parsing response:', resultData)
+      
+      if (isDev) {
+        console.log('✅ PDF parsing request accepted:', resultData)
+      }
+      
+      // If we get a session_id back, the parsing has started and we should start polling
+      if (resultData.session_id) {
+        setSessionId(resultData.session_id)
+        if (isDev) {
+          console.log('🔄 Starting progress polling for session:', resultData.session_id)
+        }
+        // The progress tracking component will handle the polling
+        return {
+          success: true,
+          session_id: resultData.session_id,
+          message: resultData.message || 'PDF parsing started'
+        }
+      }
+      
+      if (isDev) {
+        console.log('✅ PDF parsing completed successfully')
+      }
 
       if (resultData.success) {
         setSessionId(resultData.session_id || null)

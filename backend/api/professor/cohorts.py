@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 from database.connection import get_db
 from utilities.auth import get_current_user, require_admin
+from middleware.role_auth import require_professor
 from utilities.debug_logging import debug_log
 from database.models import (
     Cohort, CohortStudent, CohortSimulation, User, UserProgress, Scenario, generate_cohort_id
@@ -26,13 +27,14 @@ from database.schemas import (
     CohortSimulationCreate, CohortSimulationUpdate, CohortSimulationResponse
 )
 
-router = APIRouter(prefix="/cohorts", tags=["Cohorts"])
+router = APIRouter(prefix="/professor/cohorts", tags=["Professor Cohorts"])
 
 # --- COHORT CRUD ENDPOINTS ---
 
+@router.get("", response_model=List[CohortListResponse])
 @router.get("/", response_model=List[CohortListResponse])
 async def get_cohorts(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=1000),
@@ -40,28 +42,80 @@ async def get_cohorts(
     status: Optional[str] = Query(None)
 ):
     """Get all cohorts with optional filtering"""
-    query = db.query(Cohort)
-    
-    # Filter by creator (users can only see their own cohorts unless admin)
-    if current_user.role != "admin":
-        query = query.filter(Cohort.created_by == current_user.id)
-    
-    # Apply search filter
-    if search:
-        query = query.filter(
-            or_(
-                Cohort.title.ilike(f"%{search}%"),
-                Cohort.description.ilike(f"%{search}%"),
-                Cohort.course_code.ilike(f"%{search}%")
+    try:
+        query = db.query(Cohort)
+        
+        # Filter by creator (users can only see their own cohorts unless admin)
+        if current_user.role != "admin":
+            query = query.filter(Cohort.created_by == current_user.id)
+        
+        # Apply search filter
+        if search:
+            query = query.filter(
+                or_(
+                    Cohort.title.ilike(f"%{search}%"),
+                    Cohort.description.ilike(f"%{search}%"),
+                    Cohort.course_code.ilike(f"%{search}%")
+                )
             )
-        )
-    
-    # Apply status filter
-    if status:
-        if status == "active":
-            query = query.filter(Cohort.is_active == True)
-        elif status == "inactive":
-            query = query.filter(Cohort.is_active == False)
+        
+        # Apply status filter
+        if status:
+            if status == "active":
+                query = query.filter(Cohort.is_active == True)
+            elif status == "inactive":
+                query = query.filter(Cohort.is_active == False)
+        
+        # Order by creation date (newest first)
+        query = query.order_by(desc(Cohort.created_at))
+        
+        # Get basic cohorts first
+        cohorts = query.offset(skip).limit(limit).all()
+        
+        # Build response with simple counts
+        result = []
+        for cohort in cohorts:
+            # Get student count
+            student_count = db.query(CohortStudent).filter(
+                CohortStudent.cohort_id == cohort.id,
+                CohortStudent.status == "approved"
+            ).count()
+            
+            # Get simulation count
+            simulation_count = db.query(CohortSimulation).filter(
+                CohortSimulation.cohort_id == cohort.id
+            ).count()
+            
+            result.append(CohortListResponse(
+                id=cohort.id,
+                unique_id=cohort.unique_id,
+                title=cohort.title,
+                description=cohort.description,
+                course_code=cohort.course_code,
+                semester=cohort.semester,
+                year=cohort.year,
+                max_students=cohort.max_students,
+                is_active=cohort.is_active,
+                created_by=cohort.created_by,
+                created_at=cohort.created_at,
+                student_count=student_count,
+                simulation_count=simulation_count
+            ))
+        
+        return result
+    except Exception as e:
+        debug_log(f"Error in get_cohorts: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+@router.get("/admin/all", response_model=List[CohortListResponse])
+async def get_all_cohorts_admin(
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=1000)
+):
+    """Admin-only endpoint to get all cohorts across all users"""
+    query = db.query(Cohort).order_by(desc(Cohort.created_at))
     
     # Create subqueries for counts
     student_count_subquery = db.query(
@@ -116,7 +170,7 @@ async def get_cohorts(
 @router.get("/{cohort_unique_id}", response_model=CohortResponse)
 async def get_cohort(
     cohort_unique_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Get a specific cohort with students and simulations"""
@@ -128,7 +182,7 @@ async def get_cohort(
     if cohort.created_by != current_user.id and current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Not authorized to view this cohort")
     
-    # Get students with user details
+    # Get students with user details using eager loading
     students_query = db.query(CohortStudent, User).join(
         User, CohortStudent.student_id == User.id
     ).filter(CohortStudent.cohort_id == cohort.id)
@@ -183,7 +237,7 @@ async def get_cohort(
 @router.post("/", response_model=CohortResponse)
 async def create_cohort(
     cohort_data: CohortCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Create a new cohort"""
@@ -235,7 +289,7 @@ async def create_cohort(
 async def update_cohort(
     cohort_unique_id: str,
     cohort_data: CohortUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Update a cohort"""
@@ -277,7 +331,7 @@ async def update_cohort(
 @router.delete("/{cohort_unique_id}")
 async def delete_cohort(
     cohort_unique_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Delete a cohort and all related data"""
@@ -333,7 +387,7 @@ async def delete_cohort(
 @router.get("/{cohort_unique_id}/students", response_model=List[CohortStudentResponse])
 async def get_cohort_students(
     cohort_unique_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Get all students in a cohort"""
@@ -368,7 +422,7 @@ async def get_cohort_students(
 async def add_student_to_cohort(
     cohort_id: int,
     student_data: CohortStudentCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Add a student to a cohort"""
@@ -415,12 +469,66 @@ async def add_student_to_cohort(
         approved_at=cohort_student.approved_at
     )
 
+@router.put("/{cohort_unique_id}/students/{student_id}", response_model=CohortStudentResponse)
+async def update_student_enrollment(
+    cohort_unique_id: str,
+    student_id: int,
+    student_data: CohortStudentUpdate,
+    current_user: User = Depends(require_professor),
+    db: Session = Depends(get_db)
+):
+    """Update a student's enrollment status in a cohort"""
+    # Check if cohort exists and user has access
+    cohort = db.query(Cohort).filter(Cohort.unique_id == cohort_unique_id).first()
+    if not cohort:
+        raise HTTPException(status_code=404, detail="Cohort not found")
+    
+    if cohort.created_by != current_user.id and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Not authorized to manage this cohort")
+    
+    # Check if student enrollment exists
+    cohort_student = db.query(CohortStudent).filter(
+        CohortStudent.cohort_id == cohort.id,
+        CohortStudent.student_id == student_id
+    ).first()
+    
+    if not cohort_student:
+        raise HTTPException(status_code=404, detail="Student not enrolled in this cohort")
+    
+    # Get student user details
+    student = db.query(User).filter(User.id == student_id).first()
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    
+    # Update enrollment status
+    update_data = student_data.dict(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(cohort_student, field, value)
+    
+    # Set approval timestamp if status is being changed to approved
+    if student_data.status == "approved" and cohort_student.status != "approved":
+        cohort_student.approved_at = datetime.utcnow()
+        cohort_student.approved_by = current_user.id
+    
+    db.commit()
+    db.refresh(cohort_student)
+    
+    return CohortStudentResponse(
+        id=cohort_student.id,
+        student_id=cohort_student.student_id,
+        student_name=student.full_name,
+        student_email=student.email,
+        status=cohort_student.status,
+        enrollment_date=cohort_student.enrollment_date,
+        approved_at=cohort_student.approved_at
+    )
+
 # --- SIMULATION MANAGEMENT ENDPOINTS ---
 
 @router.get("/{cohort_unique_id}/simulations", response_model=List[CohortSimulationResponse])
 async def get_cohort_simulations(
     cohort_unique_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Get all simulations assigned to a cohort"""
@@ -487,7 +595,7 @@ async def get_cohort_simulations(
 async def assign_simulation_to_cohort(
     cohort_id: int,
     simulation_data: CohortSimulationCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Assign a simulation to a cohort"""
@@ -575,7 +683,7 @@ async def assign_simulation_to_cohort(
 async def remove_simulation_from_cohort(
     cohort_id: int,
     simulation_assignment_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_professor),
     db: Session = Depends(get_db)
 ):
     """Remove a simulation assignment from a cohort"""

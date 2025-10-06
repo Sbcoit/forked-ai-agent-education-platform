@@ -47,23 +47,67 @@ export default function PDFProgressTracker({
   const [pollingError, setPollingError] = useState<string | null>(null);
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const lastFieldUpdatesRef = useRef<Set<string>>(new Set());
+  const consecutive404sRef = useRef<number>(0);
+  const maxConsecutive404s = 10; // Stop after 10 consecutive 404s (10 seconds)
+  const pollingStartTimeRef = useRef<number>(0);
+  const maxPollingDuration = 5 * 60 * 1000; // Stop after 5 minutes
 
   const pollProgress = async () => {
     if (!sessionId) return;
+
+    // Check if we've been polling too long
+    const now = Date.now();
+    if (pollingStartTimeRef.current > 0 && (now - pollingStartTimeRef.current) > maxPollingDuration) {
+      const errorMsg = 'Session timeout: Progress polling exceeded maximum duration';
+      setPollingError(errorMsg);
+      onError?.(errorMsg);
+      stopPolling();
+      return;
+    }
+
+    // Development-only logging
+    const isDev = process.env.NODE_ENV === 'development'
 
     try {
       const response = await fetch(buildApiUrl(`/pdf-progress/${sessionId}`));
       
       if (!response.ok) {
         if (response.status === 404) {
-          // Session not found yet, keep polling
+          // Increment 404 counter
+          consecutive404sRef.current += 1;
+          
+          // If too many consecutive 404s, assume session is gone and stop polling
+          if (consecutive404sRef.current >= maxConsecutive404s) {
+            const errorMsg = 'Session not found: Progress tracking session does not exist or has expired';
+            if (isDev) {
+              console.warn(`⚠️ ${errorMsg} after ${consecutive404sRef.current} attempts`)
+            }
+            setPollingError(errorMsg);
+            onError?.(errorMsg);
+            stopPolling();
+            return;
+          }
+          
+          // Session not found yet, keep polling (expected during initialization)
+          if (isDev && consecutive404sRef.current === 1) {
+            console.log('⏳ Waiting for session to be created...')
+          }
           return;
         }
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        if (isDev) {
+          console.error(`❌ Progress polling failed:`, response.status)
+        }
+        throw new Error(`Failed to fetch progress (HTTP ${response.status})`);
       }
 
+      // Reset 404 counter on successful response
+      consecutive404sRef.current = 0;
+
       const data = await response.json();
-      console.log('Progress update received:', data);
+      
+      if (isDev && data.current_stage) {
+        console.log(`📊 Progress: ${data.overall_progress}% - ${data.current_stage}`)
+      }
       
       setProgressData(data);
       setPollingError(null);
@@ -73,7 +117,9 @@ export default function PDFProgressTracker({
         for (const [fieldName, fieldValue] of Object.entries(data.field_updates)) {
           const updateKey = `${fieldName}-${JSON.stringify(fieldValue)}`;
           if (!lastFieldUpdatesRef.current.has(updateKey)) {
-            console.log('Field update received:', fieldName, fieldValue);
+            if (isDev) {
+              console.log(`📝 Field update: ${fieldName}`)
+            }
             onFieldUpdate?.(fieldName, fieldValue);
             lastFieldUpdatesRef.current.add(updateKey);
           }
@@ -82,20 +128,26 @@ export default function PDFProgressTracker({
 
       // Check for completion
       if (data.completed) {
-        console.log('Processing completed');
+        if (isDev) {
+          console.log('✅ Processing completed')
+        }
         onComplete?.(data.result);
         stopPolling();
       }
 
       // Check for error
       if (data.error) {
-        console.error('Processing error:', data.error);
+        if (isDev) {
+          console.error('❌ Processing error:', data.error)
+        }
         onError?.(data.error);
         stopPolling();
       }
 
     } catch (error) {
-      console.error('Progress polling error:', error);
+      if (isDev) {
+        console.error('❌ Progress polling error:', error)
+      }
       setPollingError(error instanceof Error ? error.message : 'Unknown error');
     }
   };
@@ -105,6 +157,8 @@ export default function PDFProgressTracker({
     
     setIsPolling(true);
     setPollingError(null);
+    consecutive404sRef.current = 0;
+    pollingStartTimeRef.current = Date.now();
     
     // Poll immediately
     pollProgress();
@@ -119,6 +173,8 @@ export default function PDFProgressTracker({
       pollingIntervalRef.current = null;
     }
     setIsPolling(false);
+    consecutive404sRef.current = 0;
+    pollingStartTimeRef.current = 0;
   };
 
   useEffect(() => {

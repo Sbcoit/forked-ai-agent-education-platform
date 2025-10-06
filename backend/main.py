@@ -45,7 +45,7 @@ from api.pdf_progress import router as progress_router
 from api.simulation import router as simulation_router
 from api.publishing import router as publishing_router
 from api.oauth import router as oauth_router, lifespan as oauth_lifespan
-from api.cohorts import router as cohorts_router
+from api.professor.cohorts import router as professor_cohorts_router
 from services.session_manager import session_manager_lifespan
 
 # Startup check module was removed - startup checks are no longer performed
@@ -146,6 +146,8 @@ async def startup_event():
 def get_cors_origins():
     """Get CORS origins based on environment"""
     base_origins = [
+        "https://trustworthy-perfection-production.up.railway.app",
+        "https://frontend-development-b10e.up.railway.app",
         "http://localhost:3000", 
         "http://localhost:5173", 
         "http://127.0.0.1:3000", 
@@ -156,22 +158,31 @@ def get_cors_origins():
     # Add production origins from environment variable
     cors_origins = os.getenv("CORS_ORIGINS")
     if cors_origins:
-        # Split by comma and add each origin
-        additional_origins = [origin.strip() for origin in cors_origins.split(",")]
+        # Split by comma and add each origin, removing trailing slashes
+        additional_origins = [origin.strip().rstrip('/') for origin in cors_origins.split(",")]
         base_origins.extend(additional_origins)
     
     # Add production origins
     if settings.environment == "production":
         base_origins.extend([
-            "https://trustworthy-perfection-production.up.railway.app",  # Your frontend URL
+            "https://frontend-development-b10e.up.railway.app",
+            "https://trustworthy-perfection-production.up.railway.app"  # Your frontend URL
         ])
     
     # Add custom frontend URL from environment if set
     frontend_url = os.getenv("FRONTEND_BASE_URL")
     if frontend_url:
-        base_origins.append(frontend_url)
+        base_origins.append(frontend_url.rstrip('/'))
     
-    return base_origins
+    # Remove duplicates while preserving order
+    seen = set()
+    unique_origins = []
+    for origin in base_origins:
+        if origin not in seen:
+            seen.add(origin)
+            unique_origins.append(origin)
+    
+    return unique_origins
 
 app.add_middleware(
     CORSMiddleware,
@@ -187,7 +198,7 @@ app.include_router(progress_router, tags=["PDF Progress"])
 app.include_router(simulation_router, tags=["Simulation"])
 app.include_router(publishing_router, tags=["Publishing"])
 app.include_router(oauth_router, tags=["OAuth"])
-app.include_router(cohorts_router, tags=["Cohorts"])
+app.include_router(professor_cohorts_router, tags=["Professor Cohorts"])
 app.include_router(professor_invitations_router, tags=["Professor Invitations"])
 app.include_router(professor_notifications_router, tags=["Professor Notifications"])
 app.include_router(messages_router, tags=["Messages"])
@@ -324,6 +335,7 @@ async def get_scenarios(
         print(f"[ERROR] Failed to fetch scenarios: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to fetch scenarios: {str(e)}")
 
+@app.get("/api/scenarios/drafts")
 @app.get("/api/scenarios/drafts/")
 async def get_draft_scenarios(
     current_user: User = Depends(get_current_user),
@@ -572,7 +584,8 @@ async def get_draft_scenario(
             relationships = db.query(scene_personas).filter(
                 scene_personas.c.scene_id == scene.id
             ).all()
-            scene_persona_relationships[scene.id] = relationships
+            # Extract persona IDs from relationships
+            scene_persona_relationships[scene.id] = [rel.persona_id for rel in relationships]
         
         scenario_data = {
             "id": scenario.id,
@@ -621,7 +634,7 @@ async def get_draft_scenario(
                     "success_metric": scene.success_metric,
                     "personas_involved": [
                         persona.name for persona in personas 
-                        if any(rel.persona_id == persona.id for rel in scene_persona_relationships.get(scene.id, []))
+                        if persona.id in scene_persona_relationships.get(scene.id, [])
                     ],
                     "created_at": scene.created_at.isoformat() if scene.created_at else None,
                     "updated_at": scene.updated_at.isoformat() if scene.updated_at else None,
@@ -639,7 +652,7 @@ async def get_draft_scenario(
                             "updated_at": persona.updated_at.isoformat() if persona.updated_at else None
                         }
                         for persona in personas 
-                        if any(rel.persona_id == persona.id for rel in scene_persona_relationships.get(scene.id, []))
+                        if persona.id in scene_persona_relationships.get(scene.id, [])
                     ]
                 }
                 for scene in scenes
@@ -755,14 +768,27 @@ async def register_user(user: UserRegister, response: Response, db: Session = De
     
     # Create access token and set HttpOnly cookie
     access_token = create_access_token(data={"sub": str(db_user.id)})
-    response.set_cookie(
-        key="access_token",
-        value=access_token,
-        httponly=True,  # HttpOnly cookie - not accessible via JavaScript
-        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",  # Use environment variable for development
-        samesite="lax", # CSRF protection
-        max_age=30 * 24 * 60 * 60  # 30 days (same as token expiry)
-    )
+    # For cross-origin requests, we need samesite="none" in production
+    is_production = settings.environment == "production"
+    
+    # Cookie expiry matches JWT token expiry (30 minutes)
+    from utilities.auth import ACCESS_TOKEN_EXPIRE_MINUTES
+    cookie_max_age = ACCESS_TOKEN_EXPIRE_MINUTES * 60  # Convert minutes to seconds
+    
+    cookie_params = {
+        "key": "access_token",
+        "value": access_token,
+        "httponly": True,  # HttpOnly cookie - not accessible via JavaScript
+        "secure": is_production,  # Required for samesite="none"
+        "samesite": "none" if is_production else "lax",  # "none" for cross-origin in production
+        "path": "/",
+        "max_age": cookie_max_age  # Matches token expiry
+    }
+    
+    # Don't set domain in production - let browser handle it
+    # Setting domain incorrectly causes cookies to fail
+    
+    response.set_cookie(**cookie_params)
     
     return db_user
 
@@ -779,14 +805,27 @@ async def login_user(user: UserLogin, response: Response, db: Session = Depends(
     access_token = create_access_token(data={"sub": str(db_user.id)})
     
     # Set HttpOnly cookie for secure authentication
-    response.set_cookie(
-        key="access_token",
-        value=access_token,
-        httponly=True,  # HttpOnly cookie - not accessible via JavaScript
-        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",  # Use environment variable for development
-        samesite="lax", # CSRF protection
-        max_age=30 * 24 * 60 * 60  # 30 days (same as token expiry)
-    )
+    # For cross-origin requests, we need samesite="none" in production
+    is_production = settings.environment == "production"
+    
+    # Cookie expiry matches JWT token expiry (30 minutes)
+    from utilities.auth import ACCESS_TOKEN_EXPIRE_MINUTES
+    cookie_max_age = ACCESS_TOKEN_EXPIRE_MINUTES * 60  # Convert minutes to seconds
+    
+    cookie_params = {
+        "key": "access_token",
+        "value": access_token,
+        "httponly": True,  # HttpOnly cookie - not accessible via JavaScript
+        "secure": is_production,  # Required for samesite="none"
+        "samesite": "none" if is_production else "lax",  # "none" for cross-origin in production
+        "path": "/",
+        "max_age": cookie_max_age  # Matches token expiry
+    }
+    
+    # Don't set domain in production - let browser handle it
+    # Setting domain incorrectly causes cookies to fail
+    
+    response.set_cookie(**cookie_params)
     
     return UserLoginResponse(
         access_token="",  # Empty token - authentication via HttpOnly cookie only
@@ -824,12 +863,20 @@ async def check_email_exists(request: dict, db: Session = Depends(get_db)):
 @app.post("/users/logout")
 async def logout_user(response: Response):
     """Logout user by clearing HttpOnly cookie"""
-    response.delete_cookie(
-        key="access_token",
-        httponly=True,
-        secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",  # Match login cookie settings
-        samesite="lax"
-    )
+    is_production = settings.environment == "production"
+    
+    cookie_params = {
+        "key": "access_token",
+        "httponly": True,
+        "secure": is_production,  # Match login cookie settings
+        "samesite": "none" if is_production else "lax",
+        "path": "/"
+    }
+    
+    # Don't set domain in production - let browser handle it
+    # Setting domain incorrectly causes cookies to fail
+    
+    response.delete_cookie(**cookie_params)
     return {"message": "Successfully logged out"}
 
 @app.get("/users/me", response_model=UserResponse)
